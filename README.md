@@ -1,52 +1,222 @@
 # BackendCacheLab
 
-BackendCacheLab is a public GitHub-ready .NET demo that shows how an LRU cache with TTL can help backend systems avoid repeated expensive work. The sample domain is shipment quote generation: calculating the same quote repeatedly is simulated as expensive, then cached behind a minimal API.
+Most developers use caches. Far fewer understand how cache eviction works.
 
-## Why This Project Exists
+**BackendCacheLab explores the algorithms behind caching by implementing an LRU cache with TTL from scratch in C# and then using it inside a small backend API.**
 
-Backend services often repeat work for identical requests: pricing, permissions, configuration lookups, route planning, feature flags, or external API calls. A small in-memory cache can reduce latency and CPU cost when the same inputs appear repeatedly.
+It is a .NET 8 learning and portfolio project for backend developers who want to understand why caches improve latency, how LRU eviction works, and why `Dictionary` plus `LinkedList` is a classic O(1) cache design.
 
-This project keeps the cache implementation readable and production-inspired without hiding the important mechanics behind a framework cache.
+## Overview
 
-## What Is an LRU Cache?
+BackendCacheLab contains:
 
-LRU means least recently used. When the cache reaches capacity, it evicts the item that has gone the longest without being read or written.
+- A generic `LruCache<TKey, TValue>` implementation.
+- Optional TTL expiration per cache entry.
+- Cache statistics for hits, misses, evictions, and expired removals.
+- A minimal API that simulates quote generation.
+- BenchmarkDotNet benchmarks comparing cached vs uncached quote calculation.
+- xUnit tests covering cache behavior.
 
-In this implementation:
+The demo API answers shipment quote requests such as:
 
-- The most recently used item is at the front of the linked list.
-- The least recently used item is at the back of the linked list.
-- A successful `TryGet` moves the item to the front.
-- A `Set` for an existing key updates the value and moves it to the front.
+```http
+GET /quotes?origin=DEL&destination=BOM&weight=10&serviceType=Express
+```
 
-## Why Dictionary + LinkedList?
+The first request performs the simulated expensive calculation. Repeating the same request returns the cached response.
 
-The cache combines two data structures:
+## Why Build This Instead of Using Redis?
 
-- `Dictionary<TKey, LinkedListNode<CacheEntry<TKey, TValue>>>` gives O(1) key lookup.
-- `LinkedList<CacheEntry<TKey, TValue>>` gives O(1) movement to the front and O(1) removal from the back.
+In production, Redis, Memcached, or a managed distributed cache is often the right choice. This project is not trying to replace them.
 
-The dictionary points directly to linked-list nodes, so the cache can find an entry and reorder it without scanning.
+BackendCacheLab exists to explain the mechanics behind caching:
 
-## TTL vs LRU Eviction
+- How a cache decides what to evict.
+- Why O(1) lookup matters.
+- How access order is tracked.
+- How TTL expiration differs from capacity eviction.
+- What cache hit/miss statistics tell you about backend behavior.
 
-LRU eviction is about capacity. If the cache is full, the least recently used item is removed to make room.
+Think of this as a small lab for understanding cache internals before reaching for infrastructure.
 
-TTL expiration is about time. An item can expire even if the cache is not full. Expired items are removed when accessed, and those removals are tracked separately in `ExpiredRemovals`.
+## Architecture
+
+```text
+Client
+  |
+  v
+BackendCacheLab.Api
+  |
+  |-- checks LruCache<QuoteRequest, QuoteResult>
+  |
+  |-- HIT  -> returns cached QuoteResult
+  |
+  |-- MISS -> runs QuoteCalculator.CalculateExpensive()
+              stores result with TTL
+              returns new QuoteResult
+
+BackendCacheLab.Core
+  |
+  |-- LruCache<TKey, TValue>
+  |-- CacheStats
+  |-- Quote simulation types
+
+BackendCacheLab.Benchmarks
+  |
+  |-- compares quote calculation with and without cache
+
+BackendCacheLab.Tests
+  |
+  |-- verifies LRU, TTL, remove, clear, and stats behavior
+```
+
+## Features
+
+- Generic cache: `LruCache<TKey, TValue>` where `TKey : notnull`.
+- O(1) average lookup using `Dictionary<TKey, LinkedListNode<CacheEntry<TKey, TValue>>>`.
+- O(1) recency updates using `LinkedList<CacheEntry<TKey, TValue>>`.
+- Most recently used item stored at the front.
+- Least recently used item stored at the back.
+- Capacity-based LRU eviction.
+- Optional TTL per cache entry.
+- Expired entries removed on access.
+- Cache statistics snapshot.
+- Basic thread safety using a private lock.
+- XML comments for public cache APIs.
+- Minimal API quote simulation.
+- BenchmarkDotNet benchmarks.
+- xUnit test coverage.
 
 ## Project Structure
 
 ```text
 BackendCacheLab.sln
+README.md
+LICENSE
+CONTRIBUTING.md
+CHANGELOG.md
+RELEASE_NOTES_v1.md
+docs/
+  screenshots/
+    benchmark-detailed-results.png
+    benchmark-summary.png
 src/
-  BackendCacheLab.Core/        LRU cache, stats, quote demo logic
-  BackendCacheLab.Api/         Minimal API using the cache
-  BackendCacheLab.Benchmarks/  BenchmarkDotNet cache comparison
+  BackendCacheLab.Core/
+    LruCache.cs
+    CacheEntry.cs
+    CacheStats.cs
+    Quotes/
+  BackendCacheLab.Api/
+    Program.cs
+  BackendCacheLab.Benchmarks/
+    Program.cs
 tests/
-  BackendCacheLab.Tests/       xUnit tests for cache behavior and stats
+  BackendCacheLab.Tests/
+    LruCacheTests.cs
 ```
 
-## Run the API
+## How It Works
+
+The cache combines two data structures:
+
+```csharp
+private readonly Dictionary<TKey, LinkedListNode<CacheEntry<TKey, TValue>>> _entries = new();
+private readonly LinkedList<CacheEntry<TKey, TValue>> _usageOrder = new();
+```
+
+The dictionary answers: **where is this key?**
+
+The linked list answers: **which item was used least recently?**
+
+When a value is added or read successfully, its node moves to the front of the list:
+
+```text
+Front = most recently used
+Back  = least recently used
+```
+
+For example, with capacity `3`:
+
+```text
+Set A -> A
+Set B -> B, A
+Set C -> C, B, A
+Get A -> A, C, B
+Set D -> D, A, C
+```
+
+`B` is evicted because it was at the back when `D` was added.
+
+The key cache operations are:
+
+```csharp
+public bool TryGet(TKey key, out TValue? value)
+public void Set(TKey key, TValue value)
+public void Set(TKey key, TValue value, TimeSpan ttl)
+public bool Remove(TKey key)
+public void Clear()
+```
+
+On a cache hit:
+
+```text
+dictionary lookup
+  -> check TTL
+  -> move linked-list node to front
+  -> increment Hits
+  -> return cached value
+```
+
+On a cache miss:
+
+```text
+dictionary lookup fails
+  -> increment Misses
+  -> return false
+```
+
+On an expired entry:
+
+```text
+dictionary lookup succeeds
+  -> TTL check fails
+  -> remove node from dictionary and linked list
+  -> increment ExpiredRemovals and Misses
+  -> return false
+```
+
+## LRU vs TTL
+
+LRU eviction and TTL expiration solve different problems.
+
+| Concept | Trigger | Purpose | Stat |
+| --- | --- | --- | --- |
+| LRU eviction | Cache reaches capacity | Frees space by removing the least recently used item | `Evictions` |
+| TTL expiration | Cached item is older than its allowed lifetime | Prevents stale data from being served | `ExpiredRemovals` |
+
+LRU is about memory pressure. TTL is about freshness.
+
+An item can be evicted before it expires if the cache fills up. An item can expire even if the cache has plenty of space.
+
+## Complexity Analysis
+
+| Operation | Complexity |
+| --- | ---: |
+| Get | O(1) |
+| Set | O(1) |
+| Evict | O(1) |
+| Remove | O(1) |
+| Clear | O(n) |
+| Stats snapshot | O(1) |
+
+Why this works:
+
+- Dictionary lookup is O(1) on average.
+- The dictionary stores direct references to linked-list nodes.
+- Linked-list node removal and insertion at the front are O(1).
+- The least recently used item is always available as `LinkedList.Last`.
+
+## Running the API
 
 ```bash
 dotnet run --project src/BackendCacheLab.Api --urls http://localhost:5000
@@ -58,20 +228,47 @@ Request a quote:
 curl "http://localhost:5000/quotes?origin=DEL&destination=BOM&weight=10&serviceType=Express"
 ```
 
-You can choose a different port by changing the `--urls` value.
+View cache stats:
 
-## API Endpoints
+```bash
+curl "http://localhost:5000/cache/stats"
+```
 
-### `GET /quotes`
+Clear the cache:
 
-Query parameters:
+```bash
+curl -X DELETE "http://localhost:5000/cache"
+```
 
-- `origin`
-- `destination`
-- `weight`
-- `serviceType`
+## Running Tests
 
-Example response on first request:
+```bash
+dotnet test
+```
+
+The tests cover:
+
+- Cache miss.
+- Cache hit.
+- Updating an existing key.
+- LRU eviction.
+- Recently accessed item is not evicted.
+- TTL expiry.
+- Remove.
+- Clear.
+- Stats tracking.
+
+## Running Benchmarks
+
+```bash
+dotnet run --project src/BackendCacheLab.Benchmarks -c Release
+```
+
+The benchmark compares repeated quote calculation with and without cache lookup.
+
+## Sample Responses
+
+First request:
 
 ```json
 {
@@ -79,13 +276,13 @@ Example response on first request:
   "destination": "BOM",
   "weight": 10,
   "serviceType": "Express",
-  "price": 157.55,
+  "price": 144.72,
   "cacheStatus": "MISS",
-  "generatedAt": "2026-05-28T09:30:00.0000000+00:00"
+  "generatedAt": "2026-05-27T19:35:49.565955+00:00"
 }
 ```
 
-Example response when the same request is served from cache:
+Repeated request:
 
 ```json
 {
@@ -93,17 +290,13 @@ Example response when the same request is served from cache:
   "destination": "BOM",
   "weight": 10,
   "serviceType": "Express",
-  "price": 157.55,
+  "price": 144.72,
   "cacheStatus": "HIT",
-  "generatedAt": "2026-05-28T09:30:00.0000000+00:00"
+  "generatedAt": "2026-05-27T19:35:49.565955+00:00"
 }
 ```
 
-If an expired cached item is discovered during lookup, `cacheStatus` is returned as `MISS_EXPIRED`.
-
-### `GET /cache/stats`
-
-Returns cache counters:
+Cache stats:
 
 ```json
 {
@@ -116,42 +309,46 @@ Returns cache counters:
 }
 ```
 
-### `DELETE /cache`
+The unchanged `generatedAt` value on a repeated request shows that the API returned the cached quote instead of calculating a new one.
 
-Clears all cached quote responses.
+## Benchmark Results
 
-## Run Tests
+Benchmark environment from the captured run:
 
-```bash
-dotnet test
-```
+- BenchmarkDotNet `0.13.12`
+- .NET SDK `8.0.125`
+- Runtime `.NET 8.0.25`
+- macOS `15.7.5`
+- Apple M4, Arm64 RyuJIT
 
-The tests cover cache misses, hits, updates, LRU eviction, recent-access ordering, TTL expiry, remove, clear, and stats tracking.
+![Benchmark detailed results](docs/screenshots/benchmark-detailed-results.png)
 
-## Run Benchmarks
+![Benchmark summary](docs/screenshots/benchmark-summary.png)
 
-```bash
-dotnet run --project src/BackendCacheLab.Benchmarks -c Release
-```
+Readable summary:
 
-The benchmarks compare repeated quote calculation with and without cache lookup.
+| Method | Mean | Allocation | What it means |
+| --- | ---: | ---: | --- |
+| `WithoutCache` | 114,871.93 ns | 624 B | Recalculates the quote every time |
+| `WithCache` | 28.45 ns | 0 B | Returns the already cached quote |
 
-## Complexity
+The cached path is dramatically faster in this benchmark because it avoids the simulated expensive quote calculation and returns an existing object from memory.
 
-| Operation | Average Complexity | Notes |
-| --- | ---: | --- |
-| `TryGet` hit | O(1) | Dictionary lookup plus linked-list move to front |
-| `TryGet` miss | O(1) | Dictionary lookup |
-| `Set` existing key | O(1) | Update node and move to front |
-| `Set` new key under capacity | O(1) | Add dictionary entry and front node |
-| `Set` new key at capacity | O(1) | Remove back node, add front node |
-| `Remove` | O(1) | Dictionary lookup plus linked-list removal |
-| `Clear` | O(n) | Clears all stored entries |
-| `CacheStats` | O(1) | Returns a snapshot |
+## Lessons Learned
 
-## Design Notes
+- Caching is not just storage; it is a policy decision.
+- `Dictionary` plus `LinkedList` is a practical way to implement O(1) LRU behavior.
+- LRU protects capacity, while TTL protects freshness.
+- Cache stats make behavior visible instead of mysterious.
+- Benchmarks are useful only when the scenario matches the real access pattern.
+- A small, well-tested implementation can explain backend performance concepts clearly.
 
-- Public cache methods are protected by a private lock for basic thread safety.
-- `CacheStats` is exposed as a snapshot so callers do not observe partially updated counters.
-- TTL removals and LRU evictions are counted separately because they answer different operational questions.
-- The quote calculator is deterministic for the same request values, which makes API behavior and benchmarks easier to reason about.
+## Future Improvements
+
+- Add optional maximum item size or weighted capacity.
+- Add a background cleanup strategy for expired entries.
+- Add async quote simulation to model external services.
+- Add OpenAPI/Swagger documentation for the API.
+- Add GitHub Actions for build, test, and benchmark smoke checks.
+- Add API screenshots for `MISS`, `HIT`, and `/cache/stats` examples.
+
